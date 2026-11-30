@@ -18,7 +18,10 @@ export const SubscriptionManagement: React.FC<{ currentUser: User }> = ({ curren
 
   const fetchSubscriptions = async () => {
     try {
-      const res = await fetch('/api/subscriptions');
+      const token = localStorage.getItem('jb_sess_token') || '';
+      const res = await fetch('/api/subscriptions', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
       if (!res.ok) throw new Error(`HTTP error ${res.status}`);
       const data = await res.json();
       setSubscriptions(Array.isArray(data) ? data : []);
@@ -29,7 +32,11 @@ export const SubscriptionManagement: React.FC<{ currentUser: User }> = ({ curren
   };
 
   const deleteSubscription = async (id: string) => {
-    await fetch(`/api/subscriptions/${id}`, { method: 'DELETE' });
+    const token = localStorage.getItem('jb_sess_token') || '';
+    await fetch(`/api/subscriptions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: token ? { Authorization: `Bearer ${token}` } : {}
+    });
     fetchSubscriptions();
   };
 

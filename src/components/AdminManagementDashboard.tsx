@@ -102,7 +102,10 @@ export const AdminManagementDashboard: React.FC<AdminManagementDashboardProps> =
   const fetchOverview = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/admin/overview');
+      const token = localStorage.getItem('jb_sess_token') || '';
+      const res = await fetch('/api/admin/overview', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
       const data = await res.json();
       if (res.ok) {
         setLawyers(data.lawyers || []);
@@ -152,6 +155,9 @@ export const AdminManagementDashboard: React.FC<AdminManagementDashboardProps> =
         return;
       }
 
+      if (data.sessionToken) {
+        localStorage.setItem('jb_sess_token', data.sessionToken);
+      }
       setStaffUser(data.user);
       setLoginPassword('');
       if (onStaffLoginSuccess) {
@@ -207,9 +213,13 @@ export const AdminManagementDashboard: React.FC<AdminManagementDashboardProps> =
 
     const execute = async () => {
       try {
+        const token = localStorage.getItem('jb_sess_token') || '';
         const res = await fetch(`/api/admin/lawyers/${encodeURIComponent(lawyerId)}/verify-action`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
           body: JSON.stringify({
             action,
             actorEmail: staffUser.email,
@@ -249,9 +259,13 @@ export const AdminManagementDashboard: React.FC<AdminManagementDashboardProps> =
       label: `Authorize Team Member (${targetEmail})`,
       action: async () => {
         try {
+          const token = localStorage.getItem('jb_sess_token') || '';
           const res = await fetch('/api/admin/team', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {})
+            },
             body: JSON.stringify({
               email: targetEmail,
               name: targetName,
@@ -283,11 +297,15 @@ export const AdminManagementDashboard: React.FC<AdminManagementDashboardProps> =
       label: `Remove Team Member (${email})`,
       action: async () => {
         try {
+          const token = localStorage.getItem('jb_sess_token') || '';
           const res = await fetch(
             `/api/admin/team/${encodeURIComponent(email)}?adminEmail=${encodeURIComponent(
               staffUser.email || 'srijenponugoti667@gmail.com'
             )}`,
-            { method: 'DELETE' }
+            {
+              method: 'DELETE',
+              headers: token ? { Authorization: `Bearer ${token}` } : {}
+            }
           );
           const data = await res.json();
           if (res.ok) {

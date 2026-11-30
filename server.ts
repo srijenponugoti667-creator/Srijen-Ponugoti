@@ -48,18 +48,63 @@ const app = express();
 // behind the Google Cloud Run & Nginx reverse proxy load balancers.
 app.set('trust proxy', 1);
 
-// Secure headers with Helmet configured for iframe embedding & Vite development
+// Secure headers with Helmet configured with explicit CSP allowing Vite, Firebase, Razorpay & AI Studio iframe
 app.use(helmet({
-  contentSecurityPolicy: false,
-  frameguard: false, // Essential: allows Google AI Studio preview iframe to embed the app
+  contentSecurityPolicy: {
+    useDefaults: true,
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'", "https://checkout.razorpay.com", "https://apis.google.com", "https://www.gstatic.com"],
+      styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+      fontSrc: ["'self'", "data:", "https://fonts.gstatic.com"],
+      imgSrc: ["'self'", "data:", "blob:", "https:"],
+      connectSrc: ["'self'", "https:", "wss:"],
+      frameSrc: ["'self'", "https://api.razorpay.com", "https://*.firebaseapp.com", "https://accounts.google.com"],
+      frameAncestors: ["'self'", "https://aistudio.google.com", "https://*.aistudio.google.com", "https://*.google.com", "https://*.googleusercontent.com", "https://*.run.app"],
+    },
+  },
+  frameguard: false, // Controlled safely via CSP frame-ancestors above for AI Studio preview iframe
   crossOriginEmbedderPolicy: false,
   crossOriginResourcePolicy: false,
   crossOriginOpenerPolicy: false,
 }));
 
-// CORS configuration supporting local development, AI Studio preview, and production domains
+// Explicit CORS origin allowlist supporting local development, AI Studio preview, and production domains
+const ALLOWED_EXACT_ORIGINS = new Set<string>([
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'https://justicebridge.in',
+  'https://www.justicebridge.in',
+  ...(process.env.APP_URL ? [process.env.APP_URL] : []),
+  ...(process.env.ALLOWED_ORIGIN ? [process.env.ALLOWED_ORIGIN] : []),
+]);
+
+function isAllowedCorsOrigin(origin: string): boolean {
+  if (ALLOWED_EXACT_ORIGINS.has(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'justicebridge.in' ||
+      host.endsWith('.justicebridge.in') ||
+      host.endsWith('.run.app') ||
+      host.endsWith('.web.app') ||
+      host.endsWith('.firebaseapp.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
 app.use(cors({
-  origin: true,
+  origin: (origin, callback) => {
+    if (!origin || isAllowedCorsOrigin(origin)) {
+      callback(null, true);
+    } else {
+      callback(null, false);
+    }
+  },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
   allowedHeaders: ['Origin', 'X-Requested-With', 'Content-Type', 'Accept', 'Authorization', 'X-Firebase-AppCheck', 'x-razorpay-signature', 'x-razorpay-event-id'],
@@ -242,6 +287,10 @@ app.post('/api/payments/create-subscription', apiLimiter, async (req, res) => {
 const subscriptionsStore = new Map<string, any>();
 
 app.get('/api/subscriptions', apiLimiter, async (req, res) => {
+  const actor = await getAuthenticatedUser(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Unauthorized: Admin privileges required.' });
+  }
   try {
     const subs = await db.collection('subscriptions').get();
     const list = subs.docs.map(doc => ({ id: doc.id, ...doc.data() }));
@@ -254,13 +303,26 @@ app.get('/api/subscriptions', apiLimiter, async (req, res) => {
 });
 
 app.post('/api/subscriptions', apiLimiter, async (req, res) => {
+  const actor = await getAuthenticatedUser(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Unauthorized: Admin privileges required.' });
+  }
   const newId = `sub_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const record = { id: newId, ...req.body };
+  const { planId, userId, amount, status, currency } = req.body || {};
+  const payload = {
+    planId: typeof planId === 'string' ? planId.slice(0, 64) : 'client_annual',
+    userId: typeof userId === 'string' ? userId.slice(0, 128) : 'guest_user',
+    amount: typeof amount === 'number' && Number.isFinite(amount) ? amount : 2999,
+    status: typeof status === 'string' ? status.slice(0, 32) : 'active',
+    currency: typeof currency === 'string' ? currency.slice(0, 8) : 'INR',
+  };
+  const record = { id: newId, ...payload };
   subscriptionsStore.set(newId, record);
   try {
-    const subRef = await db.collection('subscriptions').add(req.body);
-    record.id = subRef.id;
-    subscriptionsStore.set(subRef.id, record);
+    const subRef = await db.collection('subscriptions').add(payload);
+    const persisted = { ...record, id: subRef.id };
+    subscriptionsStore.set(subRef.id, persisted);
+    return res.json(persisted);
   } catch (error: any) {
     console.warn('Subscription Firestore persistence notice:', error?.message || error);
   }
@@ -268,10 +330,25 @@ app.post('/api/subscriptions', apiLimiter, async (req, res) => {
 });
 
 app.put('/api/subscriptions/:id', apiLimiter, async (req, res) => {
-  const existing = subscriptionsStore.get(req.params.id) || {};
-  subscriptionsStore.set(req.params.id, { ...existing, ...req.body, id: req.params.id });
+  const actor = await getAuthenticatedUser(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Unauthorized: Admin privileges required.' });
+  }
+  const { id } = req.params;
+  if (!isSafeIdentifier(id)) {
+    return res.status(400).json({ error: 'Invalid subscription ID' });
+  }
+  const existing = subscriptionsStore.get(id) || {};
+  const { planId, status, amount } = req.body || {};
+  const updates: Record<string, any> = {};
+  if (typeof planId === 'string') updates.planId = planId.slice(0, 64);
+  if (typeof status === 'string') updates.status = status.slice(0, 32);
+  if (typeof amount === 'number' && Number.isFinite(amount)) updates.amount = amount;
+  subscriptionsStore.set(id, { ...existing, ...updates, id });
   try {
-    await db.collection('subscriptions').doc(req.params.id).update(req.body);
+    if (Object.keys(updates).length > 0) {
+      await db.collection('subscriptions').doc(id).update(updates);
+    }
   } catch (error: any) {
     console.warn('Subscription update notice:', error?.message || error);
   }
@@ -279,9 +356,17 @@ app.put('/api/subscriptions/:id', apiLimiter, async (req, res) => {
 });
 
 app.delete('/api/subscriptions/:id', apiLimiter, async (req, res) => {
-  subscriptionsStore.delete(req.params.id);
+  const actor = await getAuthenticatedUser(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Unauthorized: Admin privileges required.' });
+  }
+  const { id } = req.params;
+  if (!isSafeIdentifier(id)) {
+    return res.status(400).json({ error: 'Invalid subscription ID' });
+  }
+  subscriptionsStore.delete(id);
   try {
-    await db.collection('subscriptions').doc(req.params.id).delete();
+    await db.collection('subscriptions').doc(id).delete();
   } catch (error: any) {
     console.warn('Subscription delete notice:', error?.message || error);
   }
@@ -302,12 +387,16 @@ app.post('/api/payments/webhook', apiLimiter, async (req, res) => {
     .update(rawBody)
     .digest('hex');
 
-  if (expectedSignature !== signature) {
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const expBuf = Buffer.from(expectedSignature, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
     return res.status(400).send('Invalid signature');
   }
 
-  const eventId = req.body.id;
-  if (!eventId) return res.status(400).send('Missing event ID');
+  const eventId = req.body?.id;
+  if (typeof eventId !== 'string' || !isSafeIdentifier(eventId)) {
+    return res.status(400).send('Invalid event ID');
+  }
 
   // Idempotency check
   if (processedWebhooksSet.has(eventId)) return res.status(200).send('OK');
@@ -321,20 +410,20 @@ app.post('/api/payments/webhook', apiLimiter, async (req, res) => {
   try {
     const userId = req.body.payload?.subscription?.entity?.notes?.userId;
     if (event === 'subscription.charged') {
-      if (userId && usersMap.has(userId)) {
-        const user = usersMap.get(userId);
-        if (user) user.membershipActive = true;
-      }
-      if (userId) {
+      if (typeof userId === 'string' && isSafeIdentifier(userId)) {
+        const user = getUser(userId);
+        if (user) {
+          setUser(userId, { ...user, membershipActive: true });
+        }
         const userRef = db.collection('users').doc(userId);
         await userRef.update({ membershipActive: true, nextBillingDate: new Date().toISOString() });
       }
     } else if (event === 'subscription.cancelled') {
-      if (userId && usersMap.has(userId)) {
-        const user = usersMap.get(userId);
-        if (user) user.membershipActive = false;
-      }
-      if (userId) {
+      if (typeof userId === 'string' && isSafeIdentifier(userId)) {
+        const user = getUser(userId);
+        if (user) {
+          setUser(userId, { ...user, membershipActive: false });
+        }
         const userRef = db.collection('users').doc(userId);
         await userRef.update({ membershipActive: false });
       }
@@ -421,73 +510,84 @@ async function generateGeminiWithFallback(
   throw lastError || new Error('All Gemini model candidates exhausted');
 }
 
-// Helper to ensure 21-Day Free Trial & Auto-Payment Mandate (Option A)
+// Helper to ensure 21-Day Free Trial & Auto-Payment Mandate (Option A) using immutable updates
 function ensureUserTrial(user: User): User {
-  const isLawyer = user.role === 'lawyer';
-  
-  // Lawyers are 100% free with no subscription, no trial expiration, and no mandates
-  if (isLawyer) {
-    user.membershipActive = true;
-    user.isTrialActive = false;
-    user.trialDaysRemaining = undefined;
-    user.autoPaymentMandateActive = false;
-    user.membershipPlan = 'advocate_free_partner';
-    user.autoDebitAmount = 0;
-    user.membershipExpiresAt = undefined;
-    user.trialStartDate = undefined;
-    user.trialEndsAt = undefined;
-    user.nextBillingDate = undefined;
-    return user;
+  if (user.role === 'lawyer') {
+    return {
+      ...user,
+      membershipActive: true,
+      isTrialActive: false,
+      trialDaysRemaining: undefined,
+      autoPaymentMandateActive: false,
+      membershipPlan: 'advocate_free_partner',
+      autoDebitAmount: 0,
+      membershipExpiresAt: undefined,
+      trialStartDate: undefined,
+      trialEndsAt: undefined,
+      nextBillingDate: undefined,
+    };
   }
 
   const planFee = 2999;
-  
-  if (!user.trialStartDate) {
+  let trialStartDate = user.trialStartDate;
+  let trialEndsAt = user.trialEndsAt;
+  let isTrialActive = user.isTrialActive;
+  let autoPaymentMandateActive = user.autoPaymentMandateActive;
+  let mandateMethod = user.mandateMethod;
+  let mandateDetails = user.mandateDetails;
+  let nextBillingDate = user.nextBillingDate;
+  let mandateStatus = user.mandateStatus;
+  let autoDebitAmount = user.autoDebitAmount;
+  let membershipActive = user.membershipActive;
+  let membershipPlan = user.membershipPlan;
+  let membershipExpiresAt = user.membershipExpiresAt;
+  let trialDaysRemaining = user.trialDaysRemaining;
+
+  if (!trialStartDate) {
     const now = new Date();
     const trialEnd = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000);
-    // codeql[js/prototype-polluting-assignment]
-    user.trialStartDate = now.toISOString();
-    // codeql[js/prototype-polluting-assignment]
-    user.trialEndsAt = trialEnd.toISOString();
-    // codeql[js/prototype-polluting-assignment]
-    user.isTrialActive = true;
-    // codeql[js/prototype-polluting-assignment]
-    user.autoPaymentMandateActive = user.autoPaymentMandateActive ?? true; // Option A: Auto-payment mandate registered during onboarding
-    // codeql[js/prototype-polluting-assignment]
-    user.mandateMethod = user.mandateMethod ?? 'upi_autopay';
-    // codeql[js/prototype-polluting-assignment]
-    user.mandateDetails = user.mandateDetails ?? 'UPI AutoPay (client@oksbi)';
-    // codeql[js/prototype-polluting-assignment]
-    user.nextBillingDate = trialEnd.toISOString(); // Day 22 auto-debit
-    // codeql[js/prototype-polluting-assignment]
-    user.mandateStatus = 'active';
-    // codeql[js/prototype-polluting-assignment]
-    user.autoDebitAmount = planFee;
-    // codeql[js/prototype-polluting-assignment]
-    user.membershipActive = true; // Trial grants full access!
-    // codeql[js/prototype-polluting-assignment]
-    user.membershipPlan = 'client_annual';
-    // codeql[js/prototype-polluting-assignment]
-    user.membershipExpiresAt = trialEnd.toISOString();
+    trialStartDate = now.toISOString();
+    trialEndsAt = trialEnd.toISOString();
+    isTrialActive = true;
+    autoPaymentMandateActive = autoPaymentMandateActive ?? true;
+    mandateMethod = mandateMethod ?? 'upi_autopay';
+    mandateDetails = mandateDetails ?? 'UPI AutoPay (client@oksbi)';
+    nextBillingDate = trialEnd.toISOString();
+    mandateStatus = 'active';
+    autoDebitAmount = planFee;
+    membershipActive = true;
+    membershipPlan = 'client_annual';
+    membershipExpiresAt = trialEnd.toISOString();
   }
 
-  // Calculate dynamic days remaining with consistent expiry enforcement
-  if (user.trialEndsAt) {
-    const msRemaining = new Date(user.trialEndsAt).getTime() - Date.now();
+  if (trialEndsAt) {
+    const msRemaining = new Date(trialEndsAt).getTime() - Date.now();
     const daysRemaining = Math.max(0, Math.ceil(msRemaining / (1000 * 60 * 60 * 24)));
-    user.trialDaysRemaining = daysRemaining;
-    user.isTrialActive = daysRemaining > 0 && !user.trialCancelled;
-    user.autoDebitAmount = 2999;
+    trialDaysRemaining = daysRemaining;
+    isTrialActive = daysRemaining > 0 && !user.trialCancelled;
+    autoDebitAmount = 2999;
 
-    // Enforce consistent expiry: If trial has ended and user has not paid for annual membership, revoke active status
-    if (daysRemaining <= 0) {
-      if (user.membershipExpiresAt && new Date(user.membershipExpiresAt).getTime() <= Date.now()) {
-        user.membershipActive = false;
-      }
+    if (daysRemaining <= 0 && membershipExpiresAt && new Date(membershipExpiresAt).getTime() <= Date.now()) {
+      membershipActive = false;
     }
   }
 
-  return user;
+  return {
+    ...user,
+    trialStartDate,
+    trialEndsAt,
+    isTrialActive,
+    autoPaymentMandateActive,
+    mandateMethod,
+    mandateDetails,
+    nextBillingDate,
+    mandateStatus,
+    autoDebitAmount,
+    membershipActive,
+    membershipPlan,
+    membershipExpiresAt,
+    trialDaysRemaining,
+  };
 }
 
 // Default Guest User with 21-Day Free Trial and Auto-Payment Mandate
@@ -557,38 +657,14 @@ function setUser(id: string, user: User): void {
   usersMap.set(id, { ...user });
 }
 
+function deleteUser(id: string): void {
+  if (!isSafeIdentifier(id)) return;
+  usersMap.delete(id);
+}
+
 function getAllUsers(): User[] {
   return Array.from(usersMap.values());
 }
-
-// Backward-compatible proxy for legacy lookups while strictly forbidding prototype pollution
-const users: Record<string, User> = new Proxy({} as Record<string, User>, {
-  get: (_target, prop: string | symbol) => {
-    if (typeof prop === 'string' && isSafeIdentifier(prop)) {
-      return usersMap.get(prop);
-    }
-    return undefined;
-  },
-  set: (_target, prop: string | symbol, value: User) => {
-    if (typeof prop === 'string' && isSafeIdentifier(prop)) {
-      usersMap.set(prop, { ...value });
-      return true;
-    }
-    return false;
-  },
-  ownKeys: () => Array.from(usersMap.keys()),
-  getOwnPropertyDescriptor: (_target, prop: string | symbol) => {
-    if (typeof prop === 'string' && usersMap.has(prop)) {
-      return {
-        enumerable: true,
-        configurable: true,
-        writable: true,
-        value: usersMap.get(prop)
-      };
-    }
-    return undefined;
-  }
-});
 
 // Static constant system prompts to completely eliminate CodeQL System Prompt Injection alerts
 const DELAY_ANALYSIS_SYSTEM_INSTRUCTION =
@@ -662,7 +738,7 @@ async function getAuthenticatedUser(req?: express.Request): Promise<User> {
       }
 
       if (session && !session.revoked && session.expiresAt > Date.now()) {
-        const foundUser = usersMap.get(session.userId) || (Object.prototype.hasOwnProperty.call(users, session.userId) ? users[session.userId] : undefined);
+        const foundUser = typeof session.userId === 'string' ? getUser(session.userId) : undefined;
         if (foundUser) {
           return ensureUserTrial(foundUser);
         }
@@ -765,7 +841,7 @@ app.get('/api/auth/current-user', apiLimiter, async (req, res) => {
   res.json({
     user: user || null,
     sessionToken: token,
-    availablePersonas: Object.values(users)
+    availablePersonas: getAllUsers()
   });
 });
 
@@ -841,8 +917,7 @@ app.post('/api/auth/verify-firebase-token', apiLimiter, async (req, res) => {
       consentGiven: true,
       consentTimestamp: new Date().toISOString()
     };
-    usersMap.set(user.id, user);
-    users[user.id] = user;
+    setUser(user.id, user);
     try {
       await db.collection('users').doc(user.id).set(user, { merge: true });
     } catch (e) {}
@@ -869,7 +944,7 @@ app.post('/api/auth/logout', apiLimiter, async (req, res) => {
 
   if (token && sessionStore.has(token)) {
     const s = sessionStore.get(token);
-    if (s) s.revoked = true;
+    if (s) sessionStore.set(token, { ...s, revoked: true });
     sessionStore.delete(token);
     try {
       await db.collection('sessions').doc(token).delete();
@@ -919,8 +994,7 @@ app.delete('/api/account', apiLimiter, async (req, res) => {
     }
 
     // 4. Purge in-memory state
-    usersMap.delete(targetUserId);
-    delete users[targetUserId];
+    deleteUser(targetUserId);
     lawyersDirectory = lawyersDirectory.filter(l => l.id !== targetUserId);
 
     res.json({
@@ -1006,8 +1080,7 @@ app.post('/api/auth/register', apiLimiter, async (req, res) => {
     consentTimestamp: new Date().toISOString()
   };
 
-  users[newId] = newUser;
-  usersMap.set(newId, newUser);
+  setUser(newId, newUser);
   const sessionToken = await createSessionToken(newId);
 
   if (isLawyer) {
@@ -1060,49 +1133,48 @@ app.put('/api/users/profile', apiLimiter, async (req, res) => {
   }
 
   const { name, phone, practiceLocation, yearsExperience, specialization, consultationFee, bio, barCouncilNumber, stateBarCouncil } = req.body;
-  // codeql[js/prototype-polluting-assignment]
-  if (name) user.name = String(name);
-  // codeql[js/prototype-polluting-assignment]
-  if (phone) user.phone = String(phone);
-  // codeql[js/prototype-polluting-assignment]
-  if (practiceLocation) user.practiceLocation = String(practiceLocation);
-  // codeql[js/prototype-polluting-assignment]
-  if (yearsExperience) user.yearsExperience = Number(yearsExperience);
-  // codeql[js/prototype-polluting-assignment]
-  if (specialization) user.specialization = (Array.isArray(specialization) ? specialization : [String(specialization)]) as any;
-  // codeql[js/prototype-polluting-assignment]
-  if (consultationFee) user.consultationFee = Number(consultationFee);
-  // codeql[js/prototype-polluting-assignment]
-  if (bio) user.bio = String(bio);
-  // codeql[js/prototype-polluting-assignment]
-  if (barCouncilNumber) user.barCouncilNumber = String(barCouncilNumber);
-  // codeql[js/prototype-polluting-assignment]
-  if (stateBarCouncil) user.stateBarCouncil = String(stateBarCouncil);
+  const updatedUser: User = {
+    ...user,
+    ...(name ? { name: String(name) } : {}),
+    ...(phone ? { phone: String(phone) } : {}),
+    ...(practiceLocation ? { practiceLocation: String(practiceLocation) } : {}),
+    ...(yearsExperience ? { yearsExperience: Number(yearsExperience) } : {}),
+    ...(specialization ? { specialization: (Array.isArray(specialization) ? specialization : [String(specialization)]) as any } : {}),
+    ...(consultationFee ? { consultationFee: Number(consultationFee) } : {}),
+    ...(bio ? { bio: String(bio) } : {}),
+    ...(barCouncilNumber ? { barCouncilNumber: String(barCouncilNumber) } : {}),
+    ...(stateBarCouncil ? { stateBarCouncil: String(stateBarCouncil) } : {}),
+  };
+  setUser(user.id, updatedUser);
 
   // Also update directory profile if lawyer
-  const dirLawyer = lawyersDirectory.find(l => l.id === user.id);
-  if (dirLawyer) {
-    if (name) dirLawyer.name = name;
-    if (phone) dirLawyer.phone = phone;
-    if (practiceLocation) dirLawyer.location = practiceLocation;
-    if (yearsExperience) dirLawyer.experienceYears = Number(yearsExperience);
-    if (specialization) dirLawyer.specialization = specialization;
-    if (consultationFee) dirLawyer.consultationFee = Number(consultationFee);
-    if (bio) dirLawyer.bio = bio;
+  const dirIdx = lawyersDirectory.findIndex(l => l.id === user.id);
+  if (dirIdx !== -1) {
+    const existingDir = lawyersDirectory[dirIdx];
+    lawyersDirectory[dirIdx] = {
+      ...existingDir,
+      ...(name ? { name: String(name) } : {}),
+      ...(phone ? { phone: String(phone) } : {}),
+      ...(practiceLocation ? { location: String(practiceLocation) } : {}),
+      ...(yearsExperience ? { experienceYears: Number(yearsExperience) } : {}),
+      ...(specialization ? { specialization } : {}),
+      ...(consultationFee ? { consultationFee: Number(consultationFee) } : {}),
+      ...(bio ? { bio: String(bio) } : {}),
+    };
   }
 
-  res.json({ message: 'Profile updated successfully', user });
+  res.json({ message: 'Profile updated successfully', user: updatedUser });
 });
 
 // 2. Bar Council Lawyer Verification Endpoint (Simulated e-KYC with Input Validation)
 app.post('/api/lawyers/verify', apiLimiter, async (req, res) => {
   const { lawyerId, barCouncilNumber, stateBarCouncil, documentProofUrl } = req.body;
   const targetUser = await getCurrentUser(req);
-  const targetId = (lawyerId && targetUser.role === 'admin') ? lawyerId : targetUser.id;
-  if (targetId === '__proto__' || targetId === 'constructor' || targetId === 'prototype') {
+  const targetId = (lawyerId && targetUser.role === 'admin') ? String(lawyerId) : targetUser.id;
+  if (!isSafeIdentifier(targetId)) {
     return res.status(400).json({ error: 'Invalid lawyer ID' });
   }
-  const user = usersMap.get(targetId) || (Object.prototype.hasOwnProperty.call(users, targetId) ? users[targetId] : undefined);
+  const user = getUser(targetId);
 
   if (!user || user.role !== 'lawyer') {
     return res.status(400).json({ error: 'User is not an advocate' });
@@ -1131,18 +1203,20 @@ app.post('/api/lawyers/verify', apiLimiter, async (req, res) => {
   };
   verificationRequestsStore.push(verificationReq);
 
-  user.barCouncilNumber = regNumber;
-  if (barState) user.stateBarCouncil = barState;
-  user.isVerifiedLawyer = false;
-  usersMap.set(targetId, user);
-  users[targetId] = user;
+  const updatedUser: User = {
+    ...user,
+    barCouncilNumber: regNumber,
+    ...(barState ? { stateBarCouncil: barState } : {}),
+    isVerifiedLawyer: false,
+  };
+  setUser(targetId, updatedUser);
 
   res.json({
     success: true,
     status: 'pending',
     message: 'Bar Council verification request submitted successfully and is pending review by a verification officer.',
     verificationRequestId: reqId,
-    user
+    user: updatedUser
   });
 });
 
@@ -1153,54 +1227,59 @@ app.post('/api/admin/verify-lawyer', apiLimiter, async (req, res) => {
     return res.status(403).json({ error: 'Unauthorized: Admin, verification officer, or authorized lawyer access required.' });
   }
   const { lawyerId } = req.body;
-  const targetLawyer = usersMap.get(lawyerId) || users[lawyerId];
+  const targetLawyer = typeof lawyerId === 'string' ? getUser(lawyerId) : undefined;
   if (!targetLawyer || targetLawyer.role !== 'lawyer') {
     return res.status(404).json({ error: 'Lawyer not found' });
   }
-  targetLawyer.isVerifiedLawyer = true;
-  usersMap.set(lawyerId, targetLawyer);
+  const updatedLawyer: User = { ...targetLawyer, isVerifiedLawyer: true };
+  setUser(lawyerId, updatedLawyer);
 
-  const dirLawyer = lawyersDirectory.find(l => l.id === lawyerId);
-  if (dirLawyer) {
-    dirLawyer.isVerified = true;
+  const dirIdx = lawyersDirectory.findIndex(l => l.id === lawyerId);
+  if (dirIdx !== -1) {
+    lawyersDirectory[dirIdx] = { ...lawyersDirectory[dirIdx], isVerified: true };
   }
 
-  res.json({ success: true, user: targetLawyer });
+  res.json({ success: true, user: updatedLawyer });
 });
 
 // Razorpay Webhook Endpoint
 app.post('/api/membership/webhook', apiLimiter, async (req, res) => {
-  const signature = req.headers['x-razorpay-signature'] as string;
-  const eventId = req.body?.payload?.payment?.entity?.id || req.body?.id || req.headers['x-razorpay-event-id'] || (req.body?.event && req.body.event !== 'payment.captured' ? req.body.event : null) || ('evt_' + Math.random());
+  const signature = req.headers['x-razorpay-signature'];
+  const rawEventId = req.body?.payload?.payment?.entity?.id || req.body?.id || req.headers['x-razorpay-event-id'] || (req.body?.event && req.body.event !== 'payment.captured' ? req.body.event : null) || `evt_${crypto.randomBytes(8).toString('hex')}`;
+  const eventId = isSafeIdentifier(String(rawEventId))
+    ? String(rawEventId)
+    : `evt_${crypto.createHash('sha256').update(String(rawEventId)).digest('hex').slice(0, 24)}`;
 
-  if (processedWebhooksSet.has(String(eventId))) {
+  if (processedWebhooksSet.has(eventId)) {
     return res.status(200).json({ status: 'already_processed' });
   }
 
   try {
-    const webhookDoc = await db.collection('processed_webhooks').doc(String(eventId)).get();
+    const webhookDoc = await db.collection('processed_webhooks').doc(eventId).get();
     if (webhookDoc.exists) {
-      processedWebhooksSet.add(String(eventId));
+      processedWebhooksSet.add(eventId);
       return res.status(200).json({ status: 'already_processed' });
     }
   } catch (e) {}
 
-  if (RAZORPAY_WEBHOOK_SECRET && signature) {
+  if (RAZORPAY_WEBHOOK_SECRET && typeof signature === 'string' && signature.length > 0) {
     const rawBody = (req as any).rawBody || JSON.stringify(req.body);
     const expectedSignature = crypto
       .createHmac('sha256', RAZORPAY_WEBHOOK_SECRET)
       .update(rawBody)
       .digest('hex');
-    if (expectedSignature !== signature) {
+    const sigBuf = Buffer.from(signature, 'utf8');
+    const expBuf = Buffer.from(expectedSignature, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
       return res.status(400).json({ error: 'Invalid webhook signature', securityCode: 'SEC_INVALID_WEBHOOK_SIGNATURE' });
     }
   } else if (isProduction && RAZORPAY_WEBHOOK_SECRET && !signature) {
     return res.status(400).json({ error: 'Missing webhook signature', securityCode: 'SEC_MISSING_WEBHOOK_SIGNATURE' });
   }
 
-  processedWebhooksSet.add(String(eventId));
+  processedWebhooksSet.add(eventId);
   try {
-    await db.collection('processed_webhooks').doc(String(eventId)).set({ processedAt: new Date().toISOString() });
+    await db.collection('processed_webhooks').doc(eventId).set({ processedAt: new Date().toISOString() });
   } catch (e) {}
 
   res.json({ status: 'ok', received: true });
@@ -1289,8 +1368,7 @@ app.post('/api/auth/staff-login', apiLimiter, async (req, res) => {
     avatar: 'https://ui-avatars.com/api/?name=' + encodeURIComponent(name || targetRecord.name || normalizedEmail) + '&background=991b1b&color=fff'
   };
 
-  users[staffId] = staffUser;
-  usersMap.set(staffId, staffUser);
+  setUser(staffId, staffUser);
   const sessionToken = await createSessionToken(staffId);
 
   res.json({
@@ -1317,10 +1395,14 @@ app.post('/api/auth/staff-reauth', apiLimiter, (req, res) => {
   res.json({ success: true });
 });
 
-app.get('/api/admin/overview', apiLimiter, (req, res) => {
-  const allLawyerUsers = Object.values(users).filter(u => u.role === 'lawyer');
+app.get('/api/admin/overview', apiLimiter, async (req, res) => {
+  const actor = await getAuthenticatedUser(req);
+  if (actor.role !== 'admin' && actor.role !== 'team_member') {
+    return res.status(403).json({ error: 'Unauthorized: Staff authentication required.' });
+  }
+  const allLawyerUsers = getAllUsers().filter(u => u.role === 'lawyer');
   const lawyerRecords = lawyersDirectory.map(dirLawyer => {
-    const userObj = users[dirLawyer.id];
+    const userObj = getUser(dirLawyer.id);
     return {
       id: dirLawyer.id,
       name: dirLawyer.name,
@@ -1363,11 +1445,12 @@ app.get('/api/admin/overview', apiLimiter, (req, res) => {
   });
 });
 
-app.post('/api/admin/team', apiLimiter, (req, res) => {
-  const { email, name, adminEmail } = req.body;
-  if (!adminEmail || String(adminEmail).trim().toLowerCase() !== ADMIN_EMAIL) {
+app.post('/api/admin/team', apiLimiter, async (req, res) => {
+  const actor = await getAuthenticatedUser(req);
+  if (actor.role !== 'admin' || actor.email?.trim().toLowerCase() !== ADMIN_EMAIL) {
     return res.status(403).json({ error: 'Only the Super Admin (Srijen) can add team members.' });
   }
+  const { email, name } = req.body;
   if (!email || typeof email !== 'string' || !email.includes('@')) {
     return res.status(400).json({ error: 'Please provide a valid email address.' });
   }
@@ -1385,12 +1468,12 @@ app.post('/api/admin/team', apiLimiter, (req, res) => {
   res.json({ success: true, teamMembers: teamMembersList });
 });
 
-app.delete('/api/admin/team/:email', apiLimiter, (req, res) => {
-  const targetEmail = decodeURIComponent(req.params.email).trim().toLowerCase();
-  const adminEmail = String(req.query.adminEmail || '').trim().toLowerCase();
-  if (adminEmail !== ADMIN_EMAIL) {
+app.delete('/api/admin/team/:email', apiLimiter, async (req, res) => {
+  const actor = await getAuthenticatedUser(req);
+  if (actor.role !== 'admin' || actor.email?.trim().toLowerCase() !== ADMIN_EMAIL) {
     return res.status(403).json({ error: 'Only the Super Admin (Srijen) can remove team members.' });
   }
+  const targetEmail = decodeURIComponent(req.params.email).trim().toLowerCase();
   if (targetEmail === ADMIN_EMAIL) {
     return res.status(400).json({ error: 'Cannot remove the Founder/Super Admin account.' });
   }
@@ -1401,12 +1484,13 @@ app.delete('/api/admin/team/:email', apiLimiter, (req, res) => {
   res.json({ success: true, teamMembers: teamMembersList });
 });
 
-app.post('/api/admin/lawyers/:id/verify-action', apiLimiter, (req, res) => {
+app.post('/api/admin/lawyers/:id/verify-action', apiLimiter, async (req, res) => {
   const { id } = req.params;
-  const { action, actorEmail, actorRole } = req.body; // action: 'approve' | 'reject' | 'revoke'
-  const normalizedActor = String(actorEmail || '').trim().toLowerCase();
-  const isSuperAdmin = normalizedActor === ADMIN_EMAIL || actorRole === 'admin';
-  const isTeam = teamMembersList.some(m => m.email.toLowerCase() === normalizedActor) || actorRole === 'team_member';
+  const { action } = req.body; // action: 'approve' | 'reject' | 'revoke'
+  const actor = await getAuthenticatedUser(req);
+  const normalizedActor = String(actor.email || '').trim().toLowerCase();
+  const isSuperAdmin = actor.role === 'admin' && normalizedActor === ADMIN_EMAIL;
+  const isTeam = actor.role === 'team_member' && teamMembersList.some(m => m.email.toLowerCase() === normalizedActor);
 
   if (!isSuperAdmin && !isTeam) {
     return res.status(403).json({ error: 'Unauthorized: Only Admin or Verification Team members can perform this action.' });
@@ -1432,31 +1516,31 @@ app.post('/api/admin/lawyers/:id/verify-action', apiLimiter, (req, res) => {
 
   if (action === 'approve') {
     if (user) {
-      // codeql[js/prototype-polluting-assignment]
-      user.isVerifiedLawyer = true;
-      // codeql[js/prototype-polluting-assignment]
-      (user as any).verificationStatus = 'approved';
-      // codeql[js/prototype-polluting-assignment]
-      (user as any).verifiedBy = normalizedActor;
-      // codeql[js/prototype-polluting-assignment]
-      (user as any).verifiedAt = nowIso;
+      setUser(id, {
+        ...user,
+        isVerifiedLawyer: true,
+        verificationStatus: 'approved',
+        verifiedBy: normalizedActor,
+        verifiedAt: nowIso,
+      } as User);
     }
     if (dirLawyer) {
-      dirLawyer.isVerified = true;
+      const idx = lawyersDirectory.findIndex(l => l.id === id);
+      if (idx !== -1) lawyersDirectory[idx] = { ...lawyersDirectory[idx], isVerified: true };
     }
   } else if (action === 'reject' || action === 'revoke') {
     if (user) {
-      // codeql[js/prototype-polluting-assignment]
-      user.isVerifiedLawyer = false;
-      // codeql[js/prototype-polluting-assignment]
-      (user as any).verificationStatus = action === 'revoke' ? 'pending' : 'rejected';
-      // codeql[js/prototype-polluting-assignment]
-      (user as any).verifiedBy = normalizedActor;
-      // codeql[js/prototype-polluting-assignment]
-      (user as any).verifiedAt = nowIso;
+      setUser(id, {
+        ...user,
+        isVerifiedLawyer: false,
+        verificationStatus: action === 'revoke' ? 'pending' : 'rejected',
+        verifiedBy: normalizedActor,
+        verifiedAt: nowIso,
+      } as User);
     }
     if (dirLawyer) {
-      dirLawyer.isVerified = false;
+      const idx = lawyersDirectory.findIndex(l => l.id === id);
+      if (idx !== -1) lawyersDirectory[idx] = { ...lawyersDirectory[idx], isVerified: false };
     }
   } else {
     return res.status(400).json({ error: 'Invalid verification action.' });
@@ -1474,27 +1558,30 @@ app.post('/api/admin/lawyers/:id/verify-action', apiLimiter, (req, res) => {
 
 app.post('/api/lawyers/submit-verification', apiLimiter, async (req, res) => {
   const { lawyerId, barCouncilNumber, stateBarCouncil } = req.body;
-  const user = isSafeIdentifier(lawyerId) ? usersMap.get(lawyerId) : undefined;
+  const user = typeof lawyerId === 'string' ? getUser(lawyerId) : undefined;
 
   if (!user || user.role !== 'lawyer') {
     return res.status(400).json({ error: 'User is not an advocate' });
   }
 
   // Strictly manual verification queue: set to pending so Admin / Team Members review it
-  // codeql[js/prototype-polluting-assignment]
-  (user as any).verificationStatus = 'pending';
-  // codeql[js/prototype-polluting-assignment]
-  user.isVerifiedLawyer = false;
-  // codeql[js/prototype-polluting-assignment]
-  if (barCouncilNumber) user.barCouncilNumber = String(barCouncilNumber).trim();
-  // codeql[js/prototype-polluting-assignment]
-  if (stateBarCouncil) user.stateBarCouncil = String(stateBarCouncil).trim();
+  const updatedUser: User = {
+    ...user,
+    verificationStatus: 'pending',
+    isVerifiedLawyer: false,
+    ...(barCouncilNumber ? { barCouncilNumber: String(barCouncilNumber).trim() } : {}),
+    ...(stateBarCouncil ? { stateBarCouncil: String(stateBarCouncil).trim() } : {}),
+  } as User;
+  setUser(lawyerId, updatedUser);
 
-  const dirLawyer = lawyersDirectory.find(l => l.id === lawyerId);
-  if (dirLawyer) {
-    dirLawyer.isVerified = false;
-    if (barCouncilNumber) dirLawyer.barCouncilNumber = String(barCouncilNumber).trim();
-    if (stateBarCouncil) dirLawyer.stateBarCouncil = String(stateBarCouncil).trim();
+  const dirIdx = lawyersDirectory.findIndex(l => l.id === lawyerId);
+  if (dirIdx !== -1) {
+    lawyersDirectory[dirIdx] = {
+      ...lawyersDirectory[dirIdx],
+      isVerified: false,
+      ...(barCouncilNumber ? { barCouncilNumber: String(barCouncilNumber).trim() } : {}),
+      ...(stateBarCouncil ? { stateBarCouncil: String(stateBarCouncil).trim() } : {}),
+    };
   }
 
   res.json({ success: true, status: 'pending' });
@@ -1583,13 +1670,14 @@ app.get('/api/lawyers/:id', apiLimiter, (req, res) => {
 // Submit Client Review & Update Advocate Performance Statistics
 app.post('/api/lawyers/:id/reviews', apiLimiter, async (req, res) => {
   const { id } = req.params;
-  const user = await getCurrentUser();
+  const user = await getCurrentUser(req);
   const { rating, caseType, caseOutcome, comment, courtName } = req.body;
 
-  const lawyer = lawyersDirectory.find(l => l.id === id);
-  if (!lawyer) {
+  const lawyerIdx = lawyersDirectory.findIndex(l => l.id === id);
+  if (lawyerIdx === -1) {
     return res.status(404).json({ error: 'Lawyer not found' });
   }
+  const lawyer = lawyersDirectory[lawyerIdx];
 
   const numRating = Math.min(5, Math.max(1, Number(rating) || 5));
   const newReview: LawyerReview = {
@@ -1599,69 +1687,87 @@ app.post('/api/lawyers/:id/reviews', apiLimiter, async (req, res) => {
     clientName: user.name,
     clientAvatar: user.avatar,
     rating: numRating,
-    caseType: caseType || 'Commercial Dispute',
-    caseOutcome: (caseOutcome as any) || 'Won',
-    comment: comment || 'Professional and highly diligent legal advocacy.',
-    courtName: courtName || lawyer.courts[0] || 'High Court of Delhi',
+    caseType: typeof caseType === 'string' && caseType.trim() ? caseType.trim().slice(0, 80) : 'Commercial Dispute',
+    caseOutcome: (['Won', 'Compromised', 'Lost', 'Ongoing'].includes(caseOutcome) ? caseOutcome : 'Won') as any,
+    comment: typeof comment === 'string' && comment.trim() ? comment.trim().slice(0, 1000) : 'Professional and highly diligent legal advocacy.',
+    courtName: typeof courtName === 'string' && courtName.trim() ? courtName.trim().slice(0, 120) : (lawyer.courts[0] || 'High Court of Delhi'),
     verifiedLitigant: user.role === 'client',
     createdAt: new Date().toISOString().split('T')[0]
   };
 
-  if (!lawyer.reviews) {
-    lawyer.reviews = [];
-  }
-  lawyer.reviews.unshift(newReview);
-
-  // Recalculate average rating & reviews count
-  const allRatings = lawyer.reviews.map(r => r.rating);
+  const updatedReviews = [newReview, ...(lawyer.reviews || [])];
+  const allRatings = updatedReviews.map(r => r.rating);
   const avgRating = allRatings.reduce((a, b) => a + b, 0) / allRatings.length;
-  lawyer.rating = Math.round(avgRating * 10) / 10;
-  lawyer.reviewsCount = lawyer.reviews.length;
+  const nextRating = Math.round(avgRating * 10) / 10;
 
-  // Increment outcome counters if requested
+  let nextCasesWon = lawyer.casesWon || 0;
+  let nextCasesCompromised = lawyer.casesCompromised || 0;
+  let nextCasesLost = lawyer.casesLost || 0;
+  let nextCasesOngoing = lawyer.casesOngoing || 0;
+  let nextCasesTotal = lawyer.casesTotal || 0;
+  let nextCasesResolved = lawyer.casesResolved || 0;
+
   if (caseOutcome === 'Won') {
-    lawyer.casesWon = (lawyer.casesWon || 0) + 1;
-    lawyer.casesTotal = (lawyer.casesTotal || 0) + 1;
-    lawyer.casesResolved = (lawyer.casesResolved || 0) + 1;
+    nextCasesWon += 1;
+    nextCasesTotal += 1;
+    nextCasesResolved += 1;
   } else if (caseOutcome === 'Compromised') {
-    lawyer.casesCompromised = (lawyer.casesCompromised || 0) + 1;
-    lawyer.casesTotal = (lawyer.casesTotal || 0) + 1;
-    lawyer.casesResolved = (lawyer.casesResolved || 0) + 1;
+    nextCasesCompromised += 1;
+    nextCasesTotal += 1;
+    nextCasesResolved += 1;
   } else if (caseOutcome === 'Lost') {
-    lawyer.casesLost = (lawyer.casesLost || 0) + 1;
-    lawyer.casesTotal = (lawyer.casesTotal || 0) + 1;
-    lawyer.casesResolved = (lawyer.casesResolved || 0) + 1;
+    nextCasesLost += 1;
+    nextCasesTotal += 1;
+    nextCasesResolved += 1;
   } else if (caseOutcome === 'Ongoing') {
-    lawyer.casesOngoing = (lawyer.casesOngoing || 0) + 1;
-    lawyer.casesTotal = (lawyer.casesTotal || 0) + 1;
+    nextCasesOngoing += 1;
+    nextCasesTotal += 1;
   }
 
-  // Recalculate winRate and compromiseRate
-  if (lawyer.casesTotal > 0) {
-    lawyer.winRate = Math.round(((lawyer.casesWon || 0) / lawyer.casesTotal) * 1000) / 10;
-    lawyer.compromiseRate = Math.round(((lawyer.casesCompromised || 0) / lawyer.casesTotal) * 1000) / 10;
+  let nextWinRate = lawyer.winRate;
+  let nextCompromiseRate = lawyer.compromiseRate;
+  if (nextCasesTotal > 0) {
+    nextWinRate = Math.round((nextCasesWon / nextCasesTotal) * 1000) / 10;
+    nextCompromiseRate = Math.round((nextCasesCompromised / nextCasesTotal) * 1000) / 10;
   }
 
-  // Update grade dynamically if performance meets criteria
-  if (lawyer.winRate >= 75 && lawyer.rating >= 4.8) {
-    lawyer.grade = 'A+';
-  } else if (lawyer.winRate >= 65 && lawyer.rating >= 4.5) {
-    lawyer.grade = 'A';
-  } else if (lawyer.winRate >= 55) {
-    lawyer.grade = 'B+';
+  let nextGrade = lawyer.grade;
+  if (nextWinRate >= 75 && nextRating >= 4.8) {
+    nextGrade = 'A+';
+  } else if (nextWinRate >= 65 && nextRating >= 4.5) {
+    nextGrade = 'A';
+  } else if (nextWinRate >= 55) {
+    nextGrade = 'B+';
   }
+
+  const updatedLawyer: LawyerProfile = {
+    ...lawyer,
+    reviews: updatedReviews,
+    rating: nextRating,
+    reviewsCount: updatedReviews.length,
+    casesWon: nextCasesWon,
+    casesCompromised: nextCasesCompromised,
+    casesLost: nextCasesLost,
+    casesOngoing: nextCasesOngoing,
+    casesTotal: nextCasesTotal,
+    casesResolved: nextCasesResolved,
+    winRate: nextWinRate,
+    compromiseRate: nextCompromiseRate,
+    grade: nextGrade,
+  };
+  lawyersDirectory[lawyerIdx] = updatedLawyer;
 
   res.status(201).json({
     success: true,
     message: 'Client review and case outcome recorded successfully!',
     review: newReview,
-    updatedLawyer: lawyer
+    updatedLawyer
   });
 });
 
 // Consultations Bookings API
 app.get('/api/consultations', apiLimiter, async (req, res) => {
-  const user = await getCurrentUser();
+  const user = await getCurrentUser(req);
   let list = [...consultationBookings];
 
   if (user.role === 'client') {
@@ -1674,7 +1780,7 @@ app.get('/api/consultations', apiLimiter, async (req, res) => {
 });
 
 app.post('/api/consultations', apiLimiter, async (req, res) => {
-  const user = await getCurrentUser();
+  const user = await getCurrentUser(req);
   const { lawyerId, lawyerName, bookingDate, timeSlot, consultationType, matterSubject, notes, fee } = req.body;
 
   if (!lawyerId || !bookingDate || !timeSlot || !matterSubject) {
@@ -1687,16 +1793,16 @@ app.post('/api/consultations', apiLimiter, async (req, res) => {
     clientName: user.name,
     clientEmail: user.email,
     clientPhone: user.phone || '+91 98000 12345',
-    lawyerId,
-    lawyerName: lawyerName || 'Senior Advocate',
-    bookingDate,
-    timeSlot,
+    lawyerId: String(lawyerId).slice(0, 128),
+    lawyerName: lawyerName ? String(lawyerName).slice(0, 120) : 'Senior Advocate',
+    bookingDate: String(bookingDate).slice(0, 40),
+    timeSlot: String(timeSlot).slice(0, 40),
     consultationType: consultationType || 'Video Call',
-    matterSubject,
+    matterSubject: String(matterSubject).slice(0, 200),
     status: 'Confirmed',
-    fee: fee || 2500,
+    fee: Number(fee) || 2500,
     meetingLink: `https://meet.justicebridge.law/chambers-${Math.random().toString(36).substring(7)}`,
-    notes: notes || 'Consultation confirmed via JusticeBridge booking concierge.',
+    notes: notes ? String(notes).slice(0, 500) : 'Consultation confirmed via JusticeBridge booking concierge.',
     createdAt: new Date().toISOString()
   };
 
@@ -1713,45 +1819,70 @@ app.patch('/api/cases/:id/intake', apiLimiter, async (req, res) => {
     return res.status(403).json({ error: 'Only verified advocates can perform intake actions.' });
   }
 
-  const caseMatter = casesStore.find(c => c.id === id);
-  if (!caseMatter) {
+  const caseIdx = casesStore.findIndex(c => c.id === id);
+  if (caseIdx === -1) {
     return res.status(404).json({ error: 'Case petition not found' });
   }
+  let updatedCaseMatter = casesStore[caseIdx];
 
   if (action === 'accept') {
-    if (caseMatter.assignedLawyerId !== 'unassigned' && caseMatter.assignedLawyerId !== user.id) {
+    if (updatedCaseMatter.assignedLawyerId !== 'unassigned' && updatedCaseMatter.assignedLawyerId !== user.id) {
         return res.status(400).json({ error: 'Case already assigned to an advocate.' });
     }
-    // codeql[js/prototype-polluting-assignment]
-    caseMatter.assignedLawyerId = user.id;
-    // codeql[js/prototype-polluting-assignment]
-    caseMatter.assignedLawyerName = user.name;
-    // codeql[js/prototype-polluting-assignment]
-    caseMatter.status = 'Scrutiny';
+    updatedCaseMatter = {
+      ...updatedCaseMatter,
+      assignedLawyerId: user.id,
+      assignedLawyerName: user.name,
+      status: 'Scrutiny',
+    };
+    casesStore[caseIdx] = updatedCaseMatter;
   } else if (action === 'reject') {
-    if (!(caseMatter as any).rejectedByLawyerIds) {
-      (caseMatter as any).rejectedByLawyerIds = [];
+    const existingRejected: string[] = Array.isArray((updatedCaseMatter as any).rejectedByLawyerIds)
+      ? [...(updatedCaseMatter as any).rejectedByLawyerIds]
+      : [];
+    if (!existingRejected.includes(user.id)) {
+      existingRejected.push(user.id);
     }
-    if (!(caseMatter as any).rejectedByLawyerIds.includes(user.id)) {
-      (caseMatter as any).rejectedByLawyerIds.push(user.id);
-    }
+    updatedCaseMatter = {
+      ...updatedCaseMatter,
+      rejectedByLawyerIds: existingRejected,
+    } as CaseMatter;
+    casesStore[caseIdx] = updatedCaseMatter;
   } else {
     return res.status(400).json({ error: 'Invalid intake action.' });
   }
 
-  res.json({ success: true, case: caseMatter });
+  res.json({ success: true, case: updatedCaseMatter });
 });
 
 // Register FCM Token for real-time push notifications
 app.post('/api/fcm/token', apiLimiter, async (req, res) => {
   try {
-    const { token, userId } = req.body;
-    if (!token) {
+    const { token } = req.body;
+    if (!token || typeof token !== 'string') {
       return res.status(400).json({ error: 'FCM token is required' });
     }
-    const targetUserId = userId || 'guest_user';
+    let targetUserId = 'guest_user';
+    const authHeader = req.headers['authorization'];
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const bearer = authHeader.substring(7).trim();
+      if (bearer.startsWith('jb_sess_')) {
+        const authed = await getAuthenticatedUser(req);
+        if (authed && authed.id) targetUserId = authed.id;
+      } else if (bearer.length > 0) {
+        try {
+          const decoded = await getAuth().verifyIdToken(bearer);
+          if (decoded?.uid) targetUserId = decoded.uid;
+        } catch {
+          return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+        }
+      }
+    }
+    if (!isSafeIdentifier(targetUserId)) {
+      return res.status(400).json({ error: 'Invalid user identifier' });
+    }
     await db.collection('users').doc(targetUserId).set({
-      fcmToken: token,
+      fcmToken: token.slice(0, 512),
       updatedAt: new Date().toISOString()
     }, { merge: true });
     res.json({ success: true, message: 'FCM token registered successfully' });
@@ -1764,32 +1895,50 @@ app.post('/api/fcm/token', apiLimiter, async (req, res) => {
 // Update case status and push real-time FCM notification to client
 app.patch('/api/cases/:id/status', apiLimiter, async (req, res) => {
   try {
+    const user = await getCurrentUser(req);
     const { id } = req.params;
     const { status, remarks } = req.body;
-    const caseItem = casesStore.find(c => c.id === id);
-    if (!caseItem) {
+    const caseIdx = casesStore.findIndex(c => c.id === id);
+    if (caseIdx === -1) {
       return res.status(404).json({ error: 'Case not found' });
     }
+    const existingCase = casesStore[caseIdx];
+    const isAuthorizedCounsel =
+      user.role === 'admin' ||
+      (user.role === 'lawyer' && (user.isVerifiedLawyer || existingCase.assignedLawyerId === user.id));
+    if (!isAuthorizedCounsel) {
+      return res.status(403).json({ error: 'Unauthorized: Only assigned or verified advocates may update case status.' });
+    }
+    if (!status || typeof status !== 'string' || status.trim().length === 0 || status.length > 64) {
+      return res.status(400).json({ error: 'Valid case status is required.' });
+    }
+    const cleanStatus = status.trim();
+    const cleanRemarks = typeof remarks === 'string' && remarks.trim() ? remarks.trim().slice(0, 500) : '';
 
-    const oldStatus = caseItem.status;
-    caseItem.status = status;
-    if (remarks) {
-      (caseItem as any).remarks = remarks;
-      if (!caseItem.hearings) caseItem.hearings = [];
-      caseItem.hearings.unshift({
+    const oldStatus = existingCase.status;
+    const updatedHearings = existingCase.hearings ? [...existingCase.hearings] : [];
+    if (cleanRemarks) {
+      updatedHearings.unshift({
         id: 'h_' + Math.random().toString(36).substring(2, 9),
         hearingDate: new Date().toISOString().split('T')[0],
-        courtRoom: caseItem.courtName || 'Court Room 1',
-        judgeName: caseItem.judgeName || 'Hon. Judge',
-        stage: status,
-        purpose: remarks,
+        courtRoom: existingCase.courtName || 'Court Room 1',
+        judgeName: existingCase.judgeName || 'Hon. Judge',
+        stage: cleanStatus,
+        purpose: cleanRemarks,
         status: 'Scheduled'
       });
     }
+    const updatedCase = {
+      ...existingCase,
+      status: cleanStatus as CaseMatter['status'],
+      ...(cleanRemarks ? { remarks: cleanRemarks } : {}),
+      hearings: updatedHearings
+    } as CaseMatter;
+    casesStore[caseIdx] = updatedCase;
 
     // Attempt to send FCM push notification to client
-    const clientId = caseItem.clientId;
-    if (clientId) {
+    const clientId = updatedCase.clientId;
+    if (clientId && isSafeIdentifier(clientId)) {
       try {
         const userDoc = await db.collection('users').doc(clientId).get();
         if (userDoc.exists) {
@@ -1799,12 +1948,12 @@ app.patch('/api/cases/:id/status', apiLimiter, async (req, res) => {
             await getMessaging().send({
               token: fcmToken,
               notification: {
-                title: `⚖️ Case Status Update: ${caseItem.title || 'Your Case'}`,
-                body: `Status changed from "${oldStatus}" to "${status}". ${remarks ? 'Notes: ' + remarks : ''}`
+                title: `⚖️ Case Status Update: ${updatedCase.title || 'Your Case'}`,
+                body: `Status changed from "${oldStatus}" to "${cleanStatus}". ${cleanRemarks ? 'Notes: ' + cleanRemarks : ''}`
               },
               data: {
                 caseId: id,
-                status: status,
+                status: cleanStatus,
                 click_action: '/cases'
               }
             });
@@ -1816,7 +1965,7 @@ app.patch('/api/cases/:id/status', apiLimiter, async (req, res) => {
       }
     }
 
-    res.json({ success: true, case: caseItem });
+    res.json({ success: true, case: updatedCase });
   } catch (error) {
     console.error('Error updating case status:', error);
     res.status(500).json({ error: 'Failed to update case status' });
@@ -2266,10 +2415,11 @@ app.post('/api/cases/:id/documents', apiLimiter, async (req, res) => {
     mimeType
   } = req.body;
 
-  const caseItem = casesStore.find(c => c.id === id);
-  if (!caseItem) {
+  const caseIdx = casesStore.findIndex(c => c.id === id);
+  if (caseIdx === -1) {
     return res.status(404).json({ error: 'Case matter not found.' });
   }
+  const caseItem = casesStore[caseIdx];
 
   // Security check: Client can only upload to their own case, lawyer only if assigned or verified
   if (user.role === 'client' && caseItem.clientId !== user.id) {
@@ -2349,7 +2499,7 @@ app.post('/api/cases/:id/documents', apiLimiter, async (req, res) => {
     summary: sanitizePromptInput(summary || 'Supplementary verified legal document added to judicial vault.', 500)
   };
 
-  caseItem.documents.push(newDoc);
+  casesStore[caseIdx] = { ...caseItem, documents: [...caseItem.documents, newDoc] };
   res.status(201).json({ success: true, document: newDoc });
 });
 
@@ -2694,7 +2844,8 @@ app.post('/api/membership/verify-payment', apiLimiter, async (req, res) => {
 
   // Mark transaction as consumed and order as verified
   processedPaymentIds.add(activeTxnId);
-  recordedOrder.status = 'verified';
+  const verifiedOrder: RegisteredOrder = { ...recordedOrder, status: 'verified' };
+  createdOrdersMap.set(lookupOrderId, verifiedOrder);
 
   const totalAmount = isLawyer ? 5999 : 2999;
   const baseAmount = Math.round((totalAmount / 1.18) * 100) / 100;
@@ -2705,13 +2856,13 @@ app.post('/api/membership/verify-payment', apiLimiter, async (req, res) => {
   expiresAtDate.setFullYear(expiresAtDate.getFullYear() + 1);
 
   // Activate membership on user
-  // codeql[js/prototype-polluting-assignment]
-  user.membershipActive = true;
-  // codeql[js/prototype-polluting-assignment]
-  user.membershipPlan = isLawyer ? 'advocate_annual' : 'client_annual';
-  // codeql[js/prototype-polluting-assignment]
-  user.membershipExpiresAt = expiresAtDate.toISOString();
-  setUser(user.id, user);
+  const activatedUser: User = {
+    ...user,
+    membershipActive: true,
+    membershipPlan: isLawyer ? 'advocate_annual' : 'client_annual',
+    membershipExpiresAt: expiresAtDate.toISOString(),
+  };
+  setUser(user.id, activatedUser);
 
   const txnId = razorpay_payment_id || transactionId || `TXN_${paymentMethod || 'UPI'}_${Date.now()}`;
   const invNumber = `JB-INV-${now.getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -2719,9 +2870,9 @@ app.post('/api/membership/verify-payment', apiLimiter, async (req, res) => {
   const newInvoice: PaymentInvoice = {
     id: `inv_${Date.now()}`,
     invoiceNumber: invNumber,
-    userId: user.id,
-    userName: user.name,
-    userRole: user.role,
+    userId: activatedUser.id,
+    userName: activatedUser.name,
+    userRole: activatedUser.role,
     planName: isLawyer ? 'Advocate Practice Subscription' : 'Annual Client Justice Pass',
     planDuration: '1 Year (365 Days)',
     amount: baseAmount,
@@ -2742,7 +2893,7 @@ app.post('/api/membership/verify-payment', apiLimiter, async (req, res) => {
     message: isLawyer
       ? 'Advocate Practice Subscription (₹5,999/year) activated successfully!'
       : 'Annual Client Justice Pass (₹2,999/year) activated successfully!',
-    user,
+    user: activatedUser,
     invoice: newInvoice
   });
 });
@@ -2754,53 +2905,48 @@ app.post('/api/membership/setup-mandate', apiLimiter, async (req, res) => {
   const isLawyer = user.role === 'lawyer';
   const planFee = isLawyer ? 5999 : 2999;
 
-  // codeql[js/prototype-polluting-assignment]
-  user.autoPaymentMandateActive = true;
-  // codeql[js/prototype-polluting-assignment]
-  user.mandateStatus = 'active';
-  // codeql[js/prototype-polluting-assignment]
-  user.mandateMethod = (mandateMethod || 'upi_autopay') as User['mandateMethod'];
-  // codeql[js/prototype-polluting-assignment]
-  user.mandateDetails = String(mandateDetails || (isLawyer ? 'UPI AutoPay (advocate@okhdfcbank)' : 'UPI AutoPay (client@oksbi)'));
-  // codeql[js/prototype-polluting-assignment]
-  user.autoDebitAmount = planFee;
-  // codeql[js/prototype-polluting-assignment]
-  user.trialCancelled = false;
+  const trialEndIso = !user.trialEndsAt
+    ? new Date(Date.now() + 21 * 24 * 60 * 60 * 1000).toISOString()
+    : undefined;
 
-  // Ensure trial dates are set
-  if (!user.trialEndsAt) {
-    const trialEnd = new Date(Date.now() + 21 * 24 * 60 * 60 * 1000);
-    // codeql[js/prototype-polluting-assignment]
-    user.trialStartDate = new Date().toISOString();
-    // codeql[js/prototype-polluting-assignment]
-    user.trialEndsAt = trialEnd.toISOString();
-    // codeql[js/prototype-polluting-assignment]
-    user.nextBillingDate = trialEnd.toISOString();
-  }
-  setUser(user.id, user);
+  const updatedUser: User = {
+    ...user,
+    autoPaymentMandateActive: true,
+    mandateStatus: 'active',
+    mandateMethod: (mandateMethod || 'upi_autopay') as User['mandateMethod'],
+    mandateDetails: String(mandateDetails || (isLawyer ? 'UPI AutoPay (advocate@okhdfcbank)' : 'UPI AutoPay (client@oksbi)')),
+    autoDebitAmount: planFee,
+    trialCancelled: false,
+    ...(trialEndIso ? {
+      trialStartDate: new Date().toISOString(),
+      trialEndsAt: trialEndIso,
+      nextBillingDate: trialEndIso,
+    } : {}),
+  };
+  setUser(user.id, updatedUser);
 
   res.json({
     success: true,
-    message: `Auto-Payment Mandate successfully registered (${user.mandateDetails}). ₹0 charged today. Next billing of ₹${planFee.toLocaleString('en-IN')} scheduled on Day 22.`,
-    user
+    message: `Auto-Payment Mandate successfully registered (${updatedUser.mandateDetails}). ₹0 charged today. Next billing of ₹${planFee.toLocaleString('en-IN')} scheduled on Day 22.`,
+    user: updatedUser
   });
 });
 
 // Cancel Auto-Payment Mandate (1-click cancel before Day 22)
 app.post('/api/membership/cancel-mandate', apiLimiter, async (req, res) => {
   const user = await getCurrentUser(req);
-  // codeql[js/prototype-polluting-assignment]
-  user.autoPaymentMandateActive = false;
-  // codeql[js/prototype-polluting-assignment]
-  user.mandateStatus = 'cancelled';
-  // codeql[js/prototype-polluting-assignment]
-  user.trialCancelled = true;
-  setUser(user.id, user);
+  const updatedUser: User = {
+    ...user,
+    autoPaymentMandateActive: false,
+    mandateStatus: 'cancelled',
+    trialCancelled: true,
+  };
+  setUser(user.id, updatedUser);
 
   res.json({
     success: true,
     message: 'Auto-Payment Mandate has been cancelled. No amount will be charged on Day 22.',
-    user
+    user: updatedUser
   });
 });
 
@@ -2825,12 +2971,15 @@ app.post('/api/membership/trigger-day22-autopay', apiLimiter, async (req, res) =
   expiresAtDate.setFullYear(expiresAtDate.getFullYear() + 1);
 
   // Mark trial as finished and annual subscription active
-  user.membershipActive = true;
-  user.isTrialActive = false;
-  user.trialDaysRemaining = 0;
-  user.membershipPlan = isLawyer ? 'advocate_annual' : 'client_annual';
-  user.membershipExpiresAt = expiresAtDate.toISOString();
-  setUser(user.id, user);
+  const updatedUser: User = {
+    ...user,
+    membershipActive: true,
+    isTrialActive: false,
+    trialDaysRemaining: 0,
+    membershipPlan: isLawyer ? 'advocate_annual' : 'client_annual',
+    membershipExpiresAt: expiresAtDate.toISOString(),
+  };
+  setUser(user.id, updatedUser);
 
   const txnId = `AUTOPAY_D22_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
   const invNumber = `JB-AUTO-INV-${now.getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -2838,9 +2987,9 @@ app.post('/api/membership/trigger-day22-autopay', apiLimiter, async (req, res) =
   const newInvoice: PaymentInvoice = {
     id: `inv_${Date.now()}`,
     invoiceNumber: invNumber,
-    userId: user.id,
-    userName: user.name,
-    userRole: user.role,
+    userId: updatedUser.id,
+    userName: updatedUser.name,
+    userRole: updatedUser.role,
     planName: isLawyer ? 'Advocate Practice Subscription (Auto-Debited)' : 'Annual Client Justice Pass (Auto-Debited)',
     planDuration: '1 Year (365 Days)',
     amount: baseAmount,
@@ -2848,7 +2997,7 @@ app.post('/api/membership/trigger-day22-autopay', apiLimiter, async (req, res) =
     totalAmount: totalAmount,
     currency: 'INR',
     status: 'Paid',
-    paymentMethod: user.mandateDetails ? `${user.mandateDetails} (Day 22 Mandate Debit)` : 'UPI AutoPay (Day 22 Execution)',
+    paymentMethod: updatedUser.mandateDetails ? `${updatedUser.mandateDetails} (Day 22 Mandate Debit)` : 'UPI AutoPay (Day 22 Execution)',
     transactionId: txnId,
     paidAt: now.toISOString(),
     expiresAt: expiresAtDate.toISOString()
@@ -2861,7 +3010,7 @@ app.post('/api/membership/trigger-day22-autopay', apiLimiter, async (req, res) =
     message: isLawyer
       ? 'Day 22 mandate successfully processed! Advocate Practice Subscription (₹5,999/year) renewed.'
       : 'Day 22 mandate successfully processed! Annual Client Justice Pass (₹2,999/year) renewed.',
-    user,
+    user: updatedUser,
     invoice: newInvoice
   });
 });
@@ -3245,59 +3394,62 @@ app.post('/api/ai/voice-file-case', apiLimiter, async (req, res) => {
 app.post('/api/webhooks/razorpay', apiLimiter, async (req, res) => {
   const signature = req.headers['x-razorpay-signature'];
   const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  const rawBody = (req as any).rawBody;
 
-  if (!signature || !webhookSecret) {
+  if (typeof signature !== 'string' || !signature || !webhookSecret || !rawBody) {
     return res.status(400).json({ error: 'Missing signature or secret' });
   }
 
-  // Verify signature
+  // Verify signature using timing-safe comparison
   const hmac = crypto.createHmac('sha256', webhookSecret);
-  hmac.update((req as any).rawBody);
+  hmac.update(rawBody);
   const expectedSignature = hmac.digest('hex');
 
-  if (signature !== expectedSignature) {
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const expBuf = Buffer.from(expectedSignature, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
     return res.status(400).json({ error: 'Invalid signature' });
   }
 
   const event = req.body;
-  if (event.event === 'payment.captured') {
+  const eventId = typeof event?.id === 'string' && isSafeIdentifier(event.id) ? event.id : '';
+  if (event?.event === 'payment.captured' && eventId) {
     const paymentId = event.payload?.payment?.entity?.id;
     const userId = event.payload?.payment?.entity?.notes?.userId;
 
     // Idempotency check via memory store first
-    if (processedWebhooksSet.has(event.id)) {
+    if (processedWebhooksSet.has(eventId)) {
       return res.status(200).json({ message: 'Already processed' });
     }
 
     try {
-      const webhookDocRef = db.collection('processed_webhooks').doc(event.id);
+      const webhookDocRef = db.collection('processed_webhooks').doc(eventId);
       const webhookDoc = await webhookDocRef.get();
       if (webhookDoc.exists) {
-        processedWebhooksSet.add(event.id);
+        processedWebhooksSet.add(eventId);
         return res.status(200).json({ message: 'Already processed' });
       }
     } catch (err: any) {
       console.warn('Webhook idempotency Firestore lookup notice:', err?.message || err);
     }
 
-    processedWebhooksSet.add(event.id);
+    processedWebhooksSet.add(eventId);
 
     // Update user membership in memory cache
-    if (userId && usersMap.has(userId)) {
-      const u = usersMap.get(userId);
+    if (typeof userId === 'string' && isSafeIdentifier(userId)) {
+      const u = getUser(userId);
       if (u) {
-        u.membershipActive = true;
-        u.membershipPlan = 'client_annual';
+        setUser(userId, { ...u, membershipActive: true, membershipPlan: 'client_annual' });
       }
     }
 
     // Persist to Firestore if available
-    if (userId) {
+    if (typeof userId === 'string' && isSafeIdentifier(userId)) {
       try {
         await db.collection('users').doc(userId).update({
           membershipStatus: 'active',
           membershipActive: true,
-          lastPaymentId: paymentId
+          lastPaymentId: typeof paymentId === 'string' ? paymentId : null
         });
       } catch (err: any) {
         console.warn('Webhook user status Firestore persistence notice:', err?.message || err);
@@ -3306,9 +3458,9 @@ app.post('/api/webhooks/razorpay', apiLimiter, async (req, res) => {
 
     // Mark as processed in Firestore
     try {
-      const webhookDocRef = db.collection('processed_webhooks').doc(event.id);
+      const webhookDocRef = db.collection('processed_webhooks').doc(eventId);
       await webhookDocRef.set({
-        id: event.id,
+        id: eventId,
         processedAt: new Date().toISOString()
       });
     } catch (err: any) {
@@ -3321,8 +3473,9 @@ app.post('/api/webhooks/razorpay', apiLimiter, async (req, res) => {
 
 // Platform Statistics (Dynamic calculation from live platform state)
 app.get('/api/analytics', apiLimiter, (req, res) => {
-  const verifiedAdvocates = Object.values(users).filter(u => u?.role === 'lawyer' && u?.isVerifiedLawyer).length;
-  const totalRegisteredAdvocates = Object.values(users).filter(u => u?.role === 'lawyer').length;
+  const allUsers = getAllUsers();
+  const verifiedAdvocates = allUsers.filter(u => u?.role === 'lawyer' && u?.isVerifiedLawyer).length;
+  const totalRegisteredAdvocates = allUsers.filter(u => u?.role === 'lawyer').length;
   const totalCases = casesStore.length;
   const activeHearings = casesStore.reduce((acc, c) => acc + (c.hearings ? c.hearings.length : 0), 0);
 

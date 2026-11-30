@@ -63,7 +63,7 @@ app.use(helmet({
       frameAncestors: ["'self'", "https://aistudio.google.com", "https://*.aistudio.google.com", "https://*.google.com", "https://*.googleusercontent.com", "https://*.run.app"],
     },
   },
-  frameguard: false, // Controlled safely via CSP frame-ancestors above for AI Studio preview iframe
+  frameguard: { action: 'sameorigin' },
   crossOriginEmbedderPolicy: false,
   crossOriginResourcePolicy: false,
   crossOriginOpenerPolicy: false,
